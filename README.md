@@ -1,86 +1,170 @@
-# UPI Offline Mesh (MERN port)
+# UPI Offline Mesh
 
-MERN port of [perryvegehan/UPI_Without_Internet](https://github.com/perryvegehan/UPI_Without_Internet).
-Offline UPI payments are encrypted on the sender's phone, gossiped across a (simulated) mesh of phones,
-and settled exactly once when any phone with internet uploads them.
+A full-stack MERN application demonstrating how offline UPI payments can be encrypted on a sender's device, relayed across a simulated peer-to-peer mesh network, and settled **exactly once** when any internet-connected bridge device uploads them to the backend.
 
-**Stack:** MongoDB + Mongoose, Express (Node 18+), React 18 (Vite), Node `crypto`.
+## Tech Stack
 
-## Run it
+- **MongoDB & Mongoose** – Persistent accounts ledger and unique `packetHash` idempotency guard
+- **Express.js (Node.js 18+)** – REST API, bridge ingestion endpoint, mesh simulator, and settlement engine
+- **React 18 & Vite** – Interactive dashboard for composing payments, visualizing mesh hops, inspecting balances/ledger, and viewing activity logs
+- **Node.js `crypto`** – Hybrid RSA-OAEP + AES-256-GCM packet encryption and SHA-256 packet hashing
 
-Prerequisites: Node 18+ and a running MongoDB (local `mongod`, Docker, or an Atlas URI).
+## Features
+
+- **End-to-end hybrid encryption:** Payment payloads are encrypted with a fresh AES-256-GCM key wrapped using the server's RSA public key (wire format: `256B wrapped key | 12B IV | ciphertext + 16B auth tag`).
+- **Simulated mesh gossip protocol:** Virtual phones (`phone-alice`, `phone-stranger1..3`, and `phone-bridge`) exchange encrypted packets round by round while decrementing TTL on each hop.
+- **Exactly-once settlement:** Two-layer idempotency (fast in-memory claim cache + unique MongoDB index on `packetHash`) ensures duplicate uploads from multiple bridges never double-charge.
+- **Replay & tamper protection:** Enforces packet freshness (`signedAt` window + nonce) and rejects any modified RSA block, IV, ciphertext, or authentication tag.
+- **Standalone MongoDB safety:** Balances are stored as integer paise and debited via conditional atomic updates (`balancePaise >= amount`) so accounts never go negative.
+- **Interactive dashboard:** Compose payments, step through gossip rounds, flush bridges in parallel, inspect the mesh topology and live event log, and reset accounts or mesh state.
+
+## Project Structure
+
+```text
+upi-offline-mesh-mern/
+├── client/                  # React 18 + Vite frontend
+│   ├── src/
+│   │   ├── components/      # Accounts, ActivityLog, ComposeForm, DemoFlow, EventLog, Ledger, MeshDevices, MeshMap
+│   │   ├── api.js           # Backend API client
+│   │   ├── App.jsx          # Main dashboard layout
+│   │   └── styles.css       # Application styles
+│   └── vite.config.js
+├── server/                  # Express + Mongoose backend
+│   ├── src/
+│   │   ├── config/          # Environment loading & MongoDB connection
+│   │   ├── controllers/     # Route handlers
+│   │   ├── crypto/          # Hybrid RSA/AES crypto & server key holder
+│   │   ├── models/          # Mongoose schemas (Account, Transaction)
+│   │   ├── routes/          # Express API router
+│   │   ├── services/        # Mesh simulator, virtual device, bridge ingestion, idempotency, settlement, demo helpers
+│   │   ├── app.js           # Express app setup
+│   │   └── server.js        # Server entrypoint
+│   ├── tests/               # Node test runner suite (idempotency & API integration tests)
+│   └── .env.example
+└── package.json             # Root scripts for installing, running, building, and testing
+```
+
+## Getting Started
+
+### Prerequisites
+
+- **Node.js 18+**
+- **MongoDB** (local `mongod`, Docker container, or MongoDB Atlas URI)
+
+Docker one-liner for a local MongoDB instance:
+
+```bash
+docker run -d -p 27017:27017 --name mongo mongo:7
+```
+
+### Installation & Setup
 
 ```bash
 npm run install:all
 cp server/.env.example server/.env      # edit MONGO_URI if needed
+```
 
-# Development: API on :8080, React dev server on :5173 (open this one)
+### Environment Variables (`server/.env`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `8080` | Port for the Express API server |
+| `MONGO_URI` | `mongodb://127.0.0.1:27017/upimesh` | MongoDB connection string |
+| `CLIENT_ORIGIN` | `http://localhost:5173` | Allowed CORS origin for the React dev server |
+| `PACKET_TTL` | `5` | Initial hop TTL stamped on every new mesh packet |
+| `MAX_PACKET_AGE_HOURS` | `24` | Maximum allowed age of `signedAt` for replay protection |
+
+### Running the App
+
+```bash
+# Development: API on :8080, React dev server on :5173 (open http://localhost:5173)
 npm run dev
 
-# Production-style: build React, Express serves it at http://localhost:8080
+# Production-style: build React bundle and serve it from Express at http://localhost:8080
 npm run build && npm start
 ```
 
-Docker one-liner for MongoDB: `docker run -d -p 27017:27017 --name mongo mongo:7`
+## Demo Flow
 
-## Demo flow
-1. **Compose** a payment and click *Inject into mesh* (server plays the sender's phone).
-2. **Run gossip round** twice: every phone ends up holding the packet.
-3. **Bridges upload to backend**: `phone-bridge` (the only phone with internet) uploads; balances move.
-4. Click upload again: the same packet comes back `DUPLICATE_DROPPED`. Money moves once.
+1. **Compose** a payment in the dashboard and click **Inject into mesh** (the server acts as the sender's phone, encrypting the packet and placing it on the sender device).
+2. **Run gossip round** twice until every virtual phone holds a copy of the encrypted packet.
+3. **Bridges upload to backend**: `phone-bridge` (the only simulated phone with internet connectivity) uploads the packet, verifies and decrypts it, and settles the transfer.
+4. Click upload again: the duplicate packet is returned as `DUPLICATE_DROPPED` and account balances do not change.
 
-## API
+## API Reference
+
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/server-key` | Server RSA public key (base64 SPKI) |
-| GET | `/api/accounts` | Accounts and balances |
-| GET | `/api/transactions` | Last 20 ledger rows |
-| GET | `/api/mesh/state` | Every virtual device and its packets |
-| POST | `/api/demo/send` | Simulate sender phone: encrypt and inject |
-| POST | `/api/mesh/gossip` | One gossip round |
-| POST | `/api/mesh/flush` | Internet-connected devices upload (in parallel) |
-| POST | `/api/mesh/reset` | Clear mesh and idempotency cache |
-| POST | `/api/demo/reset-accounts` | Restore demo balances *(new: the DB is persistent)* |
-| POST | `/api/bridge/ingest` | The real bridge endpoint. Headers: `X-Bridge-Node-Id`, `X-Hop-Count` |
+| `GET` | `/api/server-key` | Server RSA public key (base64 SPKI) |
+| `GET` | `/api/accounts` | Accounts and current balances |
+| `GET` | `/api/transactions` | Latest 20 ledger entries |
+| `GET` | `/api/mesh/state` | Every virtual device and its buffered packets |
+| `POST` | `/api/demo/send` | Simulate sender phone: encrypt payload and inject into mesh |
+| `POST` | `/api/mesh/gossip` | Execute one gossip round across all virtual devices |
+| `POST` | `/api/mesh/flush` | Upload packets from all internet-connected bridge devices in parallel |
+| `POST` | `/api/mesh/reset` | Clear the mesh buffers and in-memory idempotency cache |
+| `POST` | `/api/demo/reset-accounts` | Restore demo account balances in MongoDB |
+| `POST` | `/api/bridge/ingest` | Bridge ingestion endpoint (Headers: `X-Bridge-Node-Id`, `X-Hop-Count`) |
 
-`/api/bridge/ingest` body: `{ packetId, ttl, createdAt, ciphertext }`.
-Response: `{ outcome: SETTLED | DUPLICATE_DROPPED | REJECTED | INVALID | ERROR, packetHash, reason, transactionId }`.
+### `POST /api/bridge/ingest`
 
-## Java to MERN mapping
-| Java / Spring | Here |
-|---|---|
-| `HybridCryptoService` (RSA-OAEP + AES-256-GCM) | `server/src/crypto/hybridCrypto.js` (same wire layout: 256B wrapped key, 12B IV, ciphertext+16B tag) |
-| `ServerKeyHolder` | `server/src/crypto/serverKeyHolder.js` |
-| `IdempotencyService` (`ConcurrentHashMap.putIfAbsent`) | `idempotencyService.js` (`Map`; atomic because `claim()` has no `await`) |
-| `BridgeIngestionService` | `bridgeIngestionService.js` (hash, claim, decrypt, freshness, settle) |
-| `SettlementService` (`@Transactional`, `@Version`) | `settlementService.js` (see below) |
-| `MeshSimulatorService`, `VirtualDevice`, `DemoService` | same names in `services/` |
-| JPA entities + H2 | Mongoose models + MongoDB |
-| Thymeleaf `dashboard.html` | React dashboard in `client/` |
+**Request body:**
 
-## Design notes
-- **Money is integer paise** in the DB, so there is no floating-point drift.
-- **Settlement without multi-document transactions** (works on standalone MongoDB):
-  1. insert the ledger row first. The unique index on `packetHash` lets only one caller proceed;
-  2. debit with a conditional atomic update (`balance >= amount`) so balances never go negative;
-  3. credit; if anything fails between debit and credit the debit is refunded and the ledger row removed.
-  If the process is killed in the middle of step 2/3 a `PENDING` row can remain. For production use a replica set and
-  wrap the three writes in `session.withTransaction()`.
-- **Idempotency** is two layers: in-memory cache (swap for Redis `SET NX EX` when running several instances) and the unique DB index.
-- Replay protection: `signedAt` must be within 24 h (configurable) and not more than 5 min in the future; the nonce makes
-  two genuine identical payments differ.
-- Demo-only, as in the original: RSA key regenerated on each start, no PIN verification, no auth on the bridge endpoint.
+```json
+{
+  "packetId": "string",
+  "ttl": 5,
+  "createdAt": "ISO-8601 timestamp",
+  "ciphertext": "base64-encoded hybrid ciphertext"
+}
+```
 
-## Tests
-Needs a running MongoDB (uses database `upimesh_test`; override with `MONGO_URI_TEST`).
+**Response body:**
+
+```json
+{
+  "outcome": "SETTLED | DUPLICATE_DROPPED | REJECTED | INVALID | ERROR",
+  "packetHash": "sha256 hex",
+  "reason": "optional detail",
+  "transactionId": "ledger id when settled"
+}
+```
+
+## Architecture & Design Notes
+
+- **Integer currency storage:** Money is stored as integer paise (`balancePaise`) in MongoDB to avoid floating-point rounding drift.
+- **Standalone MongoDB settlement:** Works without requiring a replica set:
+  1. Insert the ledger document first — the unique index on `packetHash` guarantees only one caller proceeds.
+  2. Debit the sender with a conditional atomic update (`balancePaise >= amount`) so balances can never go negative.
+  3. Credit the receiver. If an error occurs between debit and credit, the debit is refunded and the ledger row is removed.
+  *(For production deployments on a replica set, wrap these three writes inside `session.withTransaction()` to eliminate any risk of a leftover `PENDING` row on process crash.)*
+- **Two-layer idempotency:** An in-memory `Map` cache (`claim()` runs synchronously with no `await`, making it atomic per Node.js process; swap for Redis `SET NX EX` in multi-instance setups) backed by MongoDB's unique index on `packetHash`.
+- **Replay protection:** `signedAt` must fall within `MAX_PACKET_AGE_HOURS` (default 24 h) and no more than 5 minutes in the future. Each payment includes a unique nonce so two genuine identical transfers produce distinct packets.
+- **Demo-mode trade-offs:** For simplicity in local exploration, the RSA key pair is generated on each server startup, UPI PIN verification is omitted, and `/api/bridge/ingest` is unauthenticated.
+
+## Testing
+
+Requires a running MongoDB instance (defaults to database `upimesh_test`; override via `MONGO_URI_TEST`).
+
 ```bash
 npm test
 ```
-Covers: crypto round trip, tamper detection (RSA block, IV, body, tag), three bridges delivering one packet,
-DB-level duplicate guard, replay, identical-but-distinct payments, insufficient funds, overdraw race,
-expiry, malformed payloads, TTL behaviour, and the full HTTP flow.
-`SKIP_ATOMICITY_TEST=1 npm test` skips the overdraw race test (needed only for Mongo emulators such as FerretDB).
 
-## Honest limitations of the concept
-Same as the original: the receiver cannot verify funds offline, a malicious sender can double-spend across basements
-(first packet to reach the backend wins), and real BLE mesh networking is far harder than this simulation.
+The test suite covers:
+- Hybrid crypto round trips and tamper detection (RSA block, IV, ciphertext, auth tag)
+- Parallel duplicate delivery from three bridges
+- Database-level duplicate guard and overdraw race prevention
+- Replay rejection, expiry, and identical-but-distinct payments with unique nonces
+- Insufficient funds, malformed payloads, TTL decay, and end-to-end HTTP routes
+
+To skip the concurrent overdraw race test (e.g., on emulators such as FerretDB):
+
+```bash
+SKIP_ATOMICITY_TEST=1 npm test
+```
+
+## Known Limitations
+
+- Receivers cannot cryptographically verify a sender's available funds while offline.
+- A malicious sender could attempt to double-spend while disconnected; the first valid packet to reach the backend wins and subsequent conflicting packets are rejected.
+- Real Bluetooth Low Energy (BLE) / Wi-Fi Direct mesh networking introduces hardware, discovery, battery, and OS background limits beyond the scope of this simulator.
